@@ -8,7 +8,10 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
-from hermes_cli.config import get_custom_provider_context_length
+from hermes_cli.config import (
+    get_custom_provider_context_length,
+    get_custom_provider_model_max_tokens,
+)
 
 
 class TestGetCustomProviderContextLength:
@@ -142,6 +145,60 @@ class TestGetCustomProviderContextLength:
             == 400_000
         )
 
+    def test_url_matching_is_case_insensitive(self):
+        """URL scheme/host are case-insensitive per RFC 3986 — config and
+        runtime base_url may use different casing and must still match.
+
+        Backports the same hardening already present in
+        ``get_custom_provider_model_max_tokens`` so both helpers share
+        identical matching semantics."""
+        custom = [
+            {
+                "base_url": "https://Custom.Example.INVALID/v1",
+                "models": {"m": {"context_length": 32_000}},
+            }
+        ]
+        assert (
+            get_custom_provider_context_length(
+                "m", "https://custom.example.invalid/v1", custom
+            )
+            == 32_000
+        )
+        # Reverse direction: config lowercase, runtime mixed case.
+        custom2 = [
+            {
+                "base_url": "https://example.invalid/v1",
+                "models": {"m": {"context_length": 32_000}},
+            }
+        ]
+        assert (
+            get_custom_provider_context_length(
+                "m", "https://EXAMPLE.INVALID/v1", custom2
+            )
+            == 32_000
+        )
+
+    def test_rejects_boolean_context_length(self):
+        """``bool`` is a subclass of ``int`` — ``int(True)`` is 1. A YAML
+        ``context_length: true`` must NOT silently become a 1-token window;
+        the entry is skipped so the caller falls back to the default.
+
+        Backports the same hardening already present in
+        ``get_custom_provider_model_max_tokens``."""
+        for bad in (True, False):
+            custom = [
+                {
+                    "base_url": "https://example.invalid/v1",
+                    "models": {"m": {"context_length": bad}},
+                }
+            ]
+            assert (
+                get_custom_provider_context_length(
+                    "m", "https://example.invalid/v1", custom
+                )
+                is None
+            ), f"boolean context_length={bad!r} must be rejected"
+
 
 class TestGetModelContextLengthHonorsOverride:
     """agent.model_metadata.get_model_context_length must honor the
@@ -238,3 +295,197 @@ class TestContextProbeTiers:
             assert a > b, f"tiers must strictly descend, got {a} then {b}"
         # 128K is still a tier (users relying on it probe-down get there)
         assert 128_000 in CONTEXT_PROBE_TIERS
+
+
+class TestGetCustomProviderModelMaxTokens:
+    """Tests for the per-model max_tokens lookup helper.
+
+    Mirrors TestGetCustomProviderContextLength; the two helpers share the
+    same matching semantics.
+    """
+
+    def test_returns_override_for_matching_entry(self):
+        custom = [
+            {
+                "name": "volcengine-agent-plan",
+                "base_url": "https://ark.cn-beijing.volces.com/api/plan/v3",
+                "models": {"kimi-k2.7-code": {"max_tokens": 32_000}},
+            }
+        ]
+        assert (
+            get_custom_provider_model_max_tokens(
+                "kimi-k2.7-code",
+                "https://ark.cn-beijing.volces.com/api/plan/v3",
+                custom,
+            )
+            == 32_000
+        )
+
+    def test_trailing_slash_insensitive(self):
+        custom = [
+            {
+                "base_url": "https://example.invalid/v1/",
+                "models": {"m": {"max_tokens": 128_000}},
+            }
+        ]
+        assert (
+            get_custom_provider_model_max_tokens(
+                "m", "https://example.invalid/v1", custom
+            )
+            == 128_000
+        )
+        custom2 = [
+            {
+                "base_url": "https://example.invalid/v1",
+                "models": {"m": {"max_tokens": 128_000}},
+            }
+        ]
+        assert (
+            get_custom_provider_model_max_tokens(
+                "m", "https://example.invalid/v1/", custom2
+            )
+            == 128_000
+        )
+
+    def test_returns_none_when_url_does_not_match(self):
+        custom = [
+            {
+                "base_url": "https://example.invalid/v1",
+                "models": {"m": {"max_tokens": 32_000}},
+            }
+        ]
+        assert (
+            get_custom_provider_model_max_tokens(
+                "m", "https://other.invalid/v1", custom
+            )
+            is None
+        )
+
+    def test_returns_none_when_model_does_not_match(self):
+        custom = [
+            {
+                "base_url": "https://example.invalid/v1",
+                "models": {"gpt-5.5": {"max_tokens": 32_000}},
+            }
+        ]
+        assert (
+            get_custom_provider_model_max_tokens(
+                "different-model", "https://example.invalid/v1", custom
+            )
+            is None
+        )
+
+    def test_returns_none_for_string_value(self):
+        custom = [
+            {
+                "base_url": "https://example.invalid/v1",
+                "models": {"m": {"max_tokens": "32K"}},
+            }
+        ]
+        assert (
+            get_custom_provider_model_max_tokens(
+                "m", "https://example.invalid/v1", custom
+            )
+            is None
+        )
+
+    def test_returns_none_for_zero_or_negative(self):
+        for bad in (0, -1, -100):
+            custom = [
+                {
+                    "base_url": "https://example.invalid/v1",
+                    "models": {"m": {"max_tokens": bad}},
+                }
+            ]
+            assert (
+                get_custom_provider_model_max_tokens(
+                    "m", "https://example.invalid/v1", custom
+                )
+                is None
+            ), f"value {bad!r} should be rejected"
+
+    def test_empty_inputs_return_none(self):
+        assert get_custom_provider_model_max_tokens("", "http://x", [{"base_url": "http://x", "models": {"": {"max_tokens": 1}}}]) is None
+        assert get_custom_provider_model_max_tokens("m", "", [{"base_url": "", "models": {"m": {"max_tokens": 1}}}]) is None
+        assert get_custom_provider_model_max_tokens("m", "http://x", None) is None
+        assert get_custom_provider_model_max_tokens("m", "http://x", []) is None
+
+    def test_ignores_non_dict_entries(self):
+        custom = [
+            "not a dict",
+            None,
+            {"base_url": "https://example.invalid/v1", "models": "not a dict"},
+            {"base_url": "https://example.invalid/v1", "models": {"m": "not a dict"}},
+            {
+                "base_url": "https://example.invalid/v1",
+                "models": {"m": {"max_tokens": 32_000}},
+            },
+        ]
+        assert (
+            get_custom_provider_model_max_tokens(
+                "m", "https://example.invalid/v1", custom
+            )
+            == 32_000
+        )
+
+    def test_ignores_context_length_entry(self):
+        """max_tokens helper must not accidentally read context_length."""
+        custom = [
+            {
+                "base_url": "https://example.invalid/v1",
+                "models": {"m": {"context_length": 256_000}},
+            }
+        ]
+        assert (
+            get_custom_provider_model_max_tokens(
+                "m", "https://example.invalid/v1", custom
+            )
+            is None
+        )
+
+    def test_url_matching_is_case_insensitive(self):
+        """URL scheme/host are case-insensitive per RFC 3986 — config and
+        runtime base_url may use different casing and must still match."""
+        custom = [
+            {
+                "base_url": "https://Custom.Example.INVALID/v1",
+                "models": {"m": {"max_tokens": 32_000}},
+            }
+        ]
+        assert (
+            get_custom_provider_model_max_tokens(
+                "m", "https://custom.example.invalid/v1", custom
+            )
+            == 32_000
+        )
+        # Reverse direction: config lowercase, runtime mixed case.
+        custom2 = [
+            {
+                "base_url": "https://example.invalid/v1",
+                "models": {"m": {"max_tokens": 32_000}},
+            }
+        ]
+        assert (
+            get_custom_provider_model_max_tokens(
+                "m", "https://EXAMPLE.INVALID/v1", custom2
+            )
+            == 32_000
+        )
+
+    def test_rejects_boolean_max_tokens(self):
+        """``bool`` is a subclass of ``int`` — ``int(True)`` is 1. A YAML
+        ``max_tokens: true`` must NOT silently become a 1-token cap; the
+        entry is skipped so the caller falls back to the profile default."""
+        for bad in (True, False):
+            custom = [
+                {
+                    "base_url": "https://example.invalid/v1",
+                    "models": {"m": {"max_tokens": bad}},
+                }
+            ]
+            assert (
+                get_custom_provider_model_max_tokens(
+                    "m", "https://example.invalid/v1", custom
+                )
+                is None
+            ), f"boolean max_tokens={bad!r} must be rejected"

@@ -176,3 +176,98 @@ def test_lift_helper_accepts_alias_and_rejects_garbage(isolated_home):
         out = {}
         rp._lift_max_output_tokens(bad, out)
         assert "max_output_tokens" not in out
+
+
+class TestCustomProfileMaxTokensHook:
+    """CustomProfile.get_max_tokens must honor custom_providers.models.<id>.max_tokens."""
+
+    def test_per_model_max_tokens_override(self, monkeypatch):
+        from plugins.model_providers.custom import CustomProfile
+
+        profile = CustomProfile(
+            name="custom",
+            base_url="https://example.invalid/v1",
+            default_max_tokens=65536,
+        )
+        monkeypatch.setattr(
+            "hermes_cli.config.get_custom_provider_model_max_tokens",
+            lambda model, base_url, custom_providers=None: 32000
+            if model == "m"
+            else None,
+        )
+        assert profile.get_max_tokens("m") == 32000
+
+    def test_no_override_uses_default(self, monkeypatch):
+        from plugins.model_providers.custom import CustomProfile
+
+        profile = CustomProfile(
+            name="custom",
+            base_url="https://example.invalid/v1",
+            default_max_tokens=65536,
+        )
+        monkeypatch.setattr(
+            "hermes_cli.config.get_custom_provider_model_max_tokens",
+            lambda model, base_url, custom_providers=None: None,
+        )
+        assert profile.get_max_tokens("m") == 65536
+
+    def test_invalid_helper_value_falls_back_to_default(self, monkeypatch):
+        from plugins.model_providers.custom import CustomProfile
+
+        profile = CustomProfile(
+            name="custom",
+            base_url="https://example.invalid/v1",
+            default_max_tokens=65536,
+        )
+        monkeypatch.setattr(
+            "hermes_cli.config.get_custom_provider_model_max_tokens",
+            lambda model, base_url, custom_providers=None: -100,
+        )
+        assert profile.get_max_tokens("m") == 65536
+
+    def test_missing_model_or_base_url_returns_default(self):
+        from plugins.model_providers.custom import CustomProfile
+
+        profile = CustomProfile(
+            name="custom",
+            base_url="",
+            default_max_tokens=65536,
+        )
+        assert profile.get_max_tokens("m") == 65536
+        assert profile.get_max_tokens(None) == 65536
+        assert profile.get_max_tokens("") == 65536
+
+
+def test_runtime_base_url_threads_to_custom_profile_singleton(isolated_home):
+    """End-to-end: the transport threads the runtime ``base_url`` into
+    ``CustomProfile.get_max_tokens`` so the registered singleton (which has
+    ``base_url=""`` because the endpoint is user-configured at request time)
+    can still resolve per-model caps from ``custom_providers`` config.
+
+    Without threading ``base_url``, the singleton can never match a config
+    entry and always falls back to ``default_max_tokens=65536``, leaving the
+    feature non-functional in production (#max-tokens-custom-provider).
+    """
+    write_cfg, _ = isolated_home
+    write_cfg(
+        """
+        custom_providers:
+          - name: my-custom
+            base_url: https://custom.example.invalid/v1
+            models:
+              m:
+                max_tokens: 32000
+        """
+    )
+    from providers import get_provider_profile
+
+    profile = get_provider_profile("custom")
+    # Documents WHY base_url must be threaded: the registered singleton has
+    # no base_url of its own.
+    assert profile.base_url == ""
+    # With the runtime base_url, the per-model cap resolves from config.
+    assert profile.get_max_tokens("m", base_url="https://custom.example.invalid/v1") == 32000
+    # Trailing slash on either side must still match.
+    assert profile.get_max_tokens("m", base_url="https://custom.example.invalid/v1/") == 32000
+    # Without base_url, the singleton can't match any entry → static fallback.
+    assert profile.get_max_tokens("m") == 65536

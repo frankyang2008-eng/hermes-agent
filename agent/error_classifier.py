@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import enum
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
@@ -954,10 +955,12 @@ def _classify_by_status(
         # server_error" rule turns one bad request into a retry flood.
         # Detect the unambiguous request-validation signals (in either the
         # message text or the structured error code) and fail fast.
+        error_code_lower = error_code.lower()
         if (
             any(p in error_msg for p in _REQUEST_VALIDATION_PATTERNS)
-            or error_code.lower() in {"invalid_request_error", "unknown_parameter",
-                                      "unsupported_parameter"}
+            or error_code_lower in {"invalid_request_error", "unknown_parameter",
+                                    "unsupported_parameter"}
+            or _is_volcengine_max_tokens_error(error_code_lower, error_msg)
         ):
             return result_fn(
                 FailoverReason.format_error,
@@ -1112,6 +1115,7 @@ def _classify_400(
         any(p in error_msg for p in _REQUEST_VALIDATION_PATTERNS
             if p != "invalid_request_error")
         or error_code_lower in {"unknown_parameter", "unsupported_parameter"}
+        or _is_volcengine_max_tokens_error(error_code_lower, error_msg)
     ):
         return result_fn(
             FailoverReason.format_error,
@@ -1487,6 +1491,29 @@ def _extract_message(error: Exception, body: dict) -> str:
             return msg.strip()[:500]
     # Fallback to str(error)
     return str(error)[:500]
+
+
+def _is_volcengine_max_tokens_error(error_code_lower: str, error_msg: str) -> bool:
+    """Detect Volcengine ARK ``InvalidParameter`` max_tokens rejection.
+
+    Volcengine ARK returns ``InvalidParameter`` when the requested
+    ``max_tokens`` exceeds the per-model cap (e.g. "expected a value
+    <= 32768"). This is not a context-length issue; compression cannot fix
+    it and would loop forever (#volcengine-max-tokens). The regex requires
+    at least one digit after ``<=`` so a bare ``<= ...`` (punctuation only,
+    no number) doesn't match.
+
+    Shared by the 400 and 500/502 request-validation guards so the same
+    deterministic rejection is caught regardless of which status code
+    Volcengine (or a proxy in front of it) happens to return.
+    """
+    return (
+        error_code_lower == "invalidparameter"
+        and (
+            "max_tokens" in error_msg
+            or re.search(r"<=\s*\d[\d,.]*", error_msg)
+        )
+    )
 
 
 def _is_openrouter_upstream_error(body: Any, provider: str) -> bool:

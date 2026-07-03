@@ -51,6 +51,25 @@ class CustomProfile(ProviderProfile):
             return None
         return super().fetch_models(api_key=api_key, base_url=base_url, timeout=timeout)
 
+    def get_max_tokens(self, model: str | None, base_url: str | None = None) -> int | None:
+        """Per-model max_tokens from custom_providers config, fallback to default.
+
+        The registered singleton has ``base_url=""`` (the endpoint is
+        user-configured at request time), so the caller — the chat
+        completions transport — must thread the runtime ``base_url`` here.
+        Without it, no config entry can match and we always fall back to
+        ``default_max_tokens`` (#max-tokens-custom-provider).
+        """
+        effective_url = base_url or self.base_url
+        if model and effective_url:
+            # Import here to avoid circular import at module load time.
+            from hermes_cli.config import get_custom_provider_model_max_tokens
+
+            mt = get_custom_provider_model_max_tokens(model, effective_url)
+            if isinstance(mt, int) and mt > 0:
+                return mt
+        return self.default_max_tokens
+
 
 custom = CustomProfile(
     name="custom",

@@ -452,6 +452,100 @@ class TestClassifyApiError:
         assert result.reason == FailoverReason.format_error
         assert result.retryable is False
 
+    @pytest.mark.parametrize(
+        "message",
+        [
+            # Volcengine ARK: max_tokens exceeds per-model output cap.
+            'expected a value <= 32,768 for max_tokens',
+            # Wording variant without explicit max_tokens token.
+            'expected a value <= 32768',
+        ],
+    )
+    def test_400_volcengine_invalid_parameter_max_tokens_is_format_error(self, message):
+        """Volcengine ARK returns InvalidParameter when max_tokens exceeds the
+        per-model cap. It must NOT be misclassified as context_overflow and
+        routed into compression, which would loop forever."""
+        e = MockAPIError(
+            message,
+            status_code=400,
+            body={"error": {"code": "InvalidParameter", "message": message}},
+        )
+        result = classify_api_error(e)
+        assert result.reason == FailoverReason.format_error
+        assert result.retryable is False
+        assert result.should_fallback is True
+        assert result.should_compress is False
+
+    def test_400_volcengine_invalid_parameter_beats_context_overflow(self):
+        """InvalidParameter + max_tokens must win over context_overflow
+        heuristics, otherwise the retry loop would compress and resend the
+        same oversized max_tokens forever."""
+        msg = "max_tokens exceeds model limit; context length would be exceeded"
+        e = MockAPIError(
+            msg,
+            status_code=400,
+            body={"error": {"code": "InvalidParameter", "message": msg}},
+        )
+        result = classify_api_error(e)
+        assert result.reason == FailoverReason.format_error
+        assert result.retryable is False
+        assert result.should_fallback is True
+        assert result.should_compress is False
+
+    def test_400_volcengine_invalid_parameter_punctuation_only_not_matched(self):
+        """The tightened ``<=\\d`` regex must NOT fire on punctuation-only
+        ``<= ...`` (no digits). The old ``[\\d,.]+`` class matched the dots,
+        which would have mis-routed a context-overflow body as a
+        non-retryable ``format_error`` (Volcengine branch) instead of the
+        compress-and-retry ``context_overflow`` path. With the fix, the
+        Volcengine branch skips this message and the ``context length``
+        pattern routes it correctly.
+        """
+        msg = "context length exceeded; expected a value <= ..."
+        e = MockAPIError(
+            msg,
+            status_code=400,
+            body={"error": {"code": "InvalidParameter", "message": msg}},
+        )
+        result = classify_api_error(e)
+        # Volcengine branch no longer matches (no digit after ``<=``), so the
+        # context-overflow pattern wins → compression, not a hard format_error.
+        assert result.reason == FailoverReason.context_overflow
+        assert result.should_compress is True
+
+    @pytest.mark.parametrize("status_code", [500, 502])
+    @pytest.mark.parametrize(
+        "message",
+        [
+            # Volcengine ARK: max_tokens exceeds per-model output cap.
+            'expected a value <= 32,768 for max_tokens',
+            # Wording variant without explicit max_tokens token.
+            'expected a value <= 32768',
+        ],
+    )
+    def test_5xx_volcengine_invalid_parameter_max_tokens_is_format_error(
+        self, status_code, message
+    ):
+        """Volcengine InvalidParameter + max_tokens on a 5xx status must be
+        classified as format_error, NOT server_error (which would retry the
+        same deterministic rejection in a flood) or context_overflow (which
+        would compress and resend the same oversized max_tokens forever).
+
+        Regression: the 500/502 request-validation guard previously only
+        checked ``_REQUEST_VALIDATION_PATTERNS`` and a fixed set of error
+        codes, missing the Volcengine ``InvalidParameter`` shape that the
+        400 path already handled."""
+        e = MockAPIError(
+            message,
+            status_code=status_code,
+            body={"error": {"code": "InvalidParameter", "message": message}},
+        )
+        result = classify_api_error(e)
+        assert result.reason == FailoverReason.format_error
+        assert result.retryable is False
+        assert result.should_fallback is True
+        assert result.should_compress is False
+
     def test_500_with_invalid_request_error_type_is_non_retryable(self):
         e = MockAPIError(
             "bad request",

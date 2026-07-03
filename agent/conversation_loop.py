@@ -3631,6 +3631,18 @@ def run_conversation(
                             f"❌ Provider safety filter blocked this request: "
                             f"{_nonretryable_summary}"
                         )
+                    elif (
+                        classified.reason == FailoverReason.format_error
+                        and (
+                            "max_tokens" in _nonretryable_summary.lower()
+                            or re.search(r"<=\s*\d[\d,.]*", _nonretryable_summary.lower())
+                        )
+                    ):
+                        agent._emit_status(
+                            f"⚠️ The model rejected max_tokens: "
+                            f"{_nonretryable_summary} "
+                            f"Check models.<model>.max_tokens or model.max_tokens in config.yaml."
+                        )
                     else:
                         agent._emit_status(
                             f"❌ Non-retryable error (HTTP {status_code}): "

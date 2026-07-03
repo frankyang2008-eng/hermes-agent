@@ -145,13 +145,20 @@ class ProviderProfile:
         """
         return {}, {}
 
-    def get_max_tokens(self, model: str | None) -> int | None:
+    def get_max_tokens(self, model: str | None, base_url: str | None = None) -> int | None:
         """Return the default max_tokens cap for *model*.
 
         Overrideable hook for providers that need per-model output caps —
         e.g. a relay that fronts several upstream backends, each with a
         different completion-token limit. The transport calls this when
         the user hasn't set an explicit max_tokens.
+
+        ``base_url`` is the runtime endpoint URL (e.g. from
+        ``model.base_url``). The base profile ignores it — the static
+        ``default_max_tokens`` field is returned regardless — but subclasses
+        like ``CustomProfile`` use it to look up per-model caps from the
+        ``custom_providers`` config, because the registered singleton has
+        ``base_url=""`` (user-configured at request time).
 
         Default: return self.default_max_tokens (the static profile field),
         ignoring the model name. Override in a subclass to vary the cap
