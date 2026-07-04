@@ -103,6 +103,8 @@ models-dev-upstream/
 .mcp.json
 opencode.json
 config/mcporter.json
+.omc/
+.omo/
 
 hermes_cli/tui_dist/*
 hermes_cli/scripts/
